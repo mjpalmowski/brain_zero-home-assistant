@@ -605,3 +605,26 @@ def test_controller_restart_requires_identity_new_boot_and_sends_once(monkeypatc
             await c.restart_controller()
         assert not c.api.posts
     asyncio.run(run())
+
+
+def test_grid_after_target_entity_and_batch_save():
+    async def run():
+        c = new_coordinator()
+        settings = c.api.data["ess"]["settings"]
+        settings["schedule_grid_after_target"] = [0] * 5
+
+        async def post(endpoint, fields):
+            c.api.posts.append((endpoint, dict(fields)))
+            settings["schedule_grid_after_target"][2] = fields["s3_grid_after_target"]
+
+        c.api.post = post
+        await c.set_schedule(3, {"grid_after_target": True})
+        base = copy.deepcopy(settings["schedules"])
+        base[2]["grid_after_target"] = 1
+        new = copy.deepcopy(base)
+        new[2]["grid_after_target"] = 0
+        await c.set_schedules(new, base)
+        assert c.api.posts == [("ess", {"s3_grid_after_target": 1}), ("ess", {"s3_grid_after_target": 0})]
+        assert settings["schedule_grid_after_target"] == [0] * 5
+
+    asyncio.run(run())
