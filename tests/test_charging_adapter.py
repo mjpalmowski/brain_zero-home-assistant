@@ -10,6 +10,7 @@ from pathlib import Path
 import struct
 import sys
 import types
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import pytest
 
@@ -27,7 +28,29 @@ def load(name):
     return module
 
 
+class TimeZones:
+    """Stands in for homeassistant.util.dt: an executor lookup, None if unknown."""
+    def __init__(self):
+        self.lookups = []
+
+    async def async_get_time_zone(self, name):
+        self.lookups.append(name)
+        try:
+            return await asyncio.get_running_loop().run_in_executor(None, ZoneInfo, name)
+        except (ZoneInfoNotFoundError, ValueError, OSError):
+            return None
+
+
+ZONES = TimeZones()
+dt_stub = types.ModuleType("homeassistant.util.dt")
+dt_stub.async_get_time_zone = ZONES.async_get_time_zone
+for name in ("homeassistant", "homeassistant.util"):
+    sys.modules.setdefault(name, types.ModuleType(name))
+sys.modules["homeassistant.util"].dt = dt_stub
+sys.modules["homeassistant.util.dt"] = dt_stub
+
 api, battery, charging = load("api"), load("battery_link"), load("charging")
+LONDON = ZoneInfo("Europe/London")
 NIGHT = {"version": 2, "id": 1794228883, "enabled": 1, "day": 7, "start": 84600,
          "end": 19800, "victron": 1, "r4875": 1, "victron_w": 3000, "r4875_w": 4500,
          "victron_soc": 40, "r4875_soc": 100, "grid_after_target": 1, "timezone": "Europe/London"}
@@ -80,10 +103,10 @@ def test_battery_replay_wrong_key_stale_can_and_nonfinite_values_rejected():
                                         ("2026-10-25T00:00:00+00:00", 7),
                                         ("2026-11-11T00:00:00+00:00", 6)])
 def test_overnight_window_crosses_midnight_and_both_london_dst_changes(stamp, hours):
-    result = charging.recurring_window(NIGHT, utc(stamp))
+    result = charging.recurring_window(NIGHT, utc(stamp), LONDON)
     assert result is not None
     assert result["end"] - result["start"] == hours * 3600
-    assert charging.recurring_window(NIGHT, result["end"]) is None
+    assert charging.recurring_window(NIGHT, result["end"], LONDON) is None
 
 
 def test_dated_completion_survives_clock_rollback_or_restart():
@@ -96,16 +119,16 @@ def test_dated_completion_survives_clock_rollback_or_restart():
 def test_native_schedule_fallback_and_temporary_lower_cap_hysteresis():
     now = utc("2026-11-11T00:30:00+00:00")
     memo = {}
-    assert charging.lease_decision(NIGHT, EMPTY, now, 10, 2500, memo) == (None, 0)
+    assert charging.lease_decision(NIGHT, EMPTY, now, 10, 2500, memo, LONDON) == (None, 0)
     lower = {**NIGHT, "victron_w": 1800}
-    ident, watts = charging.lease_decision(lower, EMPTY, now, 39, 2500, memo)
+    ident, watts = charging.lease_decision(lower, EMPTY, now, 39, 2500, memo, LONDON)
     assert ident.startswith("overnight:") and watts == 1800
-    assert charging.lease_decision(lower, EMPTY, now, None, 2500, memo) == (ident, 0)
-    assert charging.lease_decision(lower, EMPTY, now, 40, 2500, memo)[1] == 0
-    assert charging.lease_decision(lower, EMPTY, now, 39.5, 2500, memo)[1] == 0
-    assert charging.lease_decision(lower, EMPTY, now, 38.9, 2500, memo)[1] == 1800
+    assert charging.lease_decision(lower, EMPTY, now, None, 2500, memo, LONDON) == (ident, 0)
+    assert charging.lease_decision(lower, EMPTY, now, 40, 2500, memo, LONDON)[1] == 0
+    assert charging.lease_decision(lower, EMPTY, now, 39.5, 2500, memo, LONDON)[1] == 0
+    assert charging.lease_decision(lower, EMPTY, now, 38.9, 2500, memo, LONDON)[1] == 1800
     free = {**EMPTY, "id": 19, "start": now - 10, "end": now + 10, "enabled": 1, "charge_w": 4000}
-    assert charging.lease_decision(lower, free, now, 100, 2500, memo) == ("free:19", 2500)
+    assert charging.lease_decision(lower, free, now, 100, 2500, memo, LONDON) == ("free:19", 2500)
 
 
 class Store:
@@ -231,7 +254,7 @@ async def test_free_lease_renews_short_ttl_then_clears_and_does_not_replay(monke
 async def test_explicit_overnight_edit_uses_native_slot_cas_without_changing_global_cap():
     bridge, controller, _, _ = adapter()
     bridge.supported = True
-    bridge.data["recharge"] = deepcopy(NIGHT)
+    bridge.data["recharge"], bridge.zone = deepcopy(NIGHT), LONDON
     calls = []
     async def peer(path, desired, expected_id=None):
         calls.append((path, deepcopy(desired)))
@@ -276,14 +299,14 @@ async def test_restart_renews_same_owned_lease_and_cancel_persists_without_repla
     original_id = bridge.lease_id
     restarted, next_controller, _, next_store = adapter()
     next_controller.unified = True
-    restarted.restore(store.saved[-1])
+    await restarted.restore(store.saved[-1])
     assert restarted.lease_id == original_id
     await restarted.tick()
     assert next_controller.posts[-1] == ("ess/lease", {"id": original_id, "ttl_s": 20, "charge_w": 1800})
     await restarted.set_free(cancel=True)
     assert next_controller.posts[-1] == ("ess/lease", {"id": original_id, "clear": True})
     final, _, _, _ = adapter()
-    final.restore(next_store.saved[-1])
+    await final.restore(next_store.saved[-1])
     assert final.lease_id is None
     assert final.view("free-power")["phase"] == "cancelled"
     assert final.data["free-power"]["enabled"] == 0
@@ -323,7 +346,7 @@ async def test_lost_cancel_reply_cannot_renew_or_rearm_after_restart_and_still_c
     assert controller.posts[start:] == [("ess/lease", {"id": owned, "clear": True})]
     restarted, next_controller, _, _ = adapter()
     next_controller.unified = True
-    restarted.restore(store.saved[-1])
+    await restarted.restore(store.saved[-1])
     assert restarted.view("free-power")["phase"] == "cancelled"
     await restarted.tick()
     assert [fields for path, fields in next_controller.posts if path == "ess/lease"] == [{"id": owned, "clear": True}]
@@ -355,7 +378,7 @@ async def test_fresh_external_current_never_revives_expired_battery_soc_for_a_le
     controller.unified = True
     now = utc("2026-11-11T00:30:00+00:00")
     monkeypatch.setattr(charging, "time", lambda: now)
-    bridge.data["recharge"] = {**NIGHT, "victron_w": 1800}
+    bridge.data["recharge"], bridge.zone = {**NIGHT, "victron_w": 1800}, LONDON
     bridge.battery = battery.BatterySample(20, 50, now - 11, 1)
     bridge.c.snapshot["state"] = {"bat_v": [50, 0]}
     bridge.c.fetched["state"] = charging.monotonic()
@@ -373,7 +396,7 @@ async def test_lower_overnight_cap_uses_fresh_inverter_soc_then_holds_zero_when_
     controller.unified = True
     now = utc("2026-11-11T00:30:00+00:00")
     monkeypatch.setattr(charging, "time", lambda: now)
-    bridge.data["recharge"] = {**NIGHT, "victron_w": 1800}
+    bridge.data["recharge"], bridge.zone = {**NIGHT, "victron_w": 1800}, LONDON
     bridge.battery = battery.BatterySample(90, 50, now - 11, 1)
     bridge.c.snapshot["state"] = {"soc": [20, 0], "multi_age_s": 0}
     bridge.c.fetched["state"] = charging.monotonic()
@@ -405,7 +428,7 @@ async def test_explicit_cancel_retry_survives_restart_preserves_cas_and_never_re
     revision = saved["free-power"]["id"]
     assert saved["memo"]["pending_cancel"]["base_id"] == 90
     restarted, _, _, _ = adapter()
-    restarted.restore(saved)
+    await restarted.restore(saved)
     restarted.options["r4875_host"] = "charger.local"
     current, calls = deepcopy(original), []
     async def peer(path, fields=None):
@@ -422,7 +445,7 @@ async def test_explicit_cancel_retry_survives_restart_preserves_cas_and_never_re
     await restarted.set_free(cancel=True)
     assert len([call for call in calls if call]) == 1
     # A different peer revision remains protected even after HA restarts.
-    restarted.restore(saved)
+    await restarted.restore(saved)
     current["id"] = revision + 1
     count = len([call for call in calls if call])
     with pytest.raises(api.ApiError, match="Cancellation saved in HA"):
@@ -469,7 +492,7 @@ def test_verified_entities_require_fresh_authenticated_peer_and_soc_status(monke
     clock = {"utc": now, "mono": 100}
     monkeypatch.setattr(charging, "time", lambda: clock["utc"])
     monkeypatch.setattr(charging, "monotonic", lambda: clock["mono"])
-    bridge.data["recharge"] = deepcopy(NIGHT)
+    bridge.data["recharge"], bridge.zone = deepcopy(NIGHT), LONDON
     bridge.peer["recharge"] = {**NIGHT, "clock_valid": 1}
     bridge.peer_seen["recharge"] = now
     bridge.c.snapshot["battery-input"] = {"sync_verified": True, "soc_age_s": 1,
@@ -509,3 +532,58 @@ async def test_invalid_import_cannot_arm_a_malformed_free_power_plan():
     with pytest.raises(ValueError):
         await bridge.capture_legacy("free-power", {**EMPTY, "enabled": 1})
     assert "free-power" not in bridge.data and store.saved == []
+
+
+@run_async
+async def test_zone_is_resolved_once_awaited_and_never_on_the_tick_path(monkeypatch):
+    bridge, controller, _, _ = adapter()
+    controller.unified = True
+    ZONES.lookups.clear()
+    await bridge.restore({"recharge": {**NIGHT, "victron_w": 1800}, "memo": {}})
+    assert ZONES.lookups == ["Europe/London"] and bridge.zone.key == "Europe/London"
+    now = utc("2026-11-11T00:30:00+00:00")
+    monkeypatch.setattr(charging, "time", lambda: now)
+    bridge.c.snapshot["state"] = {"soc": [20, 0], "multi_age_s": 0}
+    bridge.c.fetched["state"] = charging.monotonic()
+    for _ in range(3):
+        await bridge.tick()
+        assert bridge.view("recharge")["active"] == 1
+    assert ZONES.lookups == ["Europe/London"]
+    assert [fields["charge_w"] for path, fields in controller.posts if path == "ess/lease"][-1] == 1800
+    source = (SOURCE / "charging.py").read_text(encoding="utf-8")
+    assert "ZoneInfo" not in source and "zoneinfo" not in source
+
+
+@run_async
+async def test_plan_without_zone_takes_home_assistant_zone():
+    bridge, _, _, store = adapter()
+    plan = {key: value for key, value in NIGHT.items() if key != "timezone"}
+    await bridge.capture_legacy("recharge", plan)
+    assert bridge.data["recharge"]["timezone"] == "Europe/London"
+    assert bridge.zone.key == "Europe/London" and len(store.saved) == 1
+
+
+@pytest.mark.parametrize("zone", ["Mars/Olympus_Mons", "../../etc/passwd", "", 42, None])
+@run_async
+async def test_unknown_or_malformed_zone_is_rejected_before_anything_is_kept(zone):
+    bridge, _, _, store = adapter()
+    with pytest.raises(ValueError, match="time zone"):
+        await bridge.capture_legacy("recharge", {**NIGHT, "timezone": zone})
+    assert "recharge" not in bridge.data and bridge.zone is None and store.saved == []
+    with pytest.raises(ValueError, match="time zone"):
+        await bridge.restore({"recharge": {**NIGHT, "timezone": zone}, "memo": {}})
+    assert bridge.data == {"memo": {}} and bridge.zone is None
+
+
+@run_async
+async def test_first_overnight_plan_resolves_home_assistant_zone_before_writing():
+    bridge, controller, _, _ = adapter()
+    bridge.supported = True
+    bridge.save_peer = lambda *args, **kwargs: asyncio.sleep(0)
+    controller.settings["schedules"][0] = charging.schedule_row(bridge.view("recharge"), {"discharge": 1})
+    controller.settings["schedule_grid_after_target"][0] = 0
+    await bridge.set_overnight({"enabled": 1, "victron": 1, "victron_soc": 60, "victron_w": 1500,
+                                "start": 3600, "end": 7200})
+    assert bridge.data["recharge"]["timezone"] == "Europe/London"
+    assert bridge.zone.key == "Europe/London"
+    assert controller.posts and controller.posts[0][0] == "ess"

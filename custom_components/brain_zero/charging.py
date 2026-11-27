@@ -10,7 +10,8 @@ import hashlib
 import math
 import re
 from time import monotonic, time
-from zoneinfo import ZoneInfo
+
+from homeassistant.util import dt as dt_util
 
 from .api import ApiError
 from .battery_link import read_battery
@@ -22,15 +23,34 @@ FREE_KEYS = ("version", "id", "start", "end", "charge_w", "enabled", "completed"
 LEASE_SECONDS = 20
 
 
-def clean_plan(path, value, timezone):
-    """Keep only validated configuration, never cached status or credentials."""
+async def resolve_zone(value, default):
+    """Resolve a plan's time zone, awaited, so the event loop never reads tzdata.
+
+    An unknown, malformed or missing zone name is rejected here, before the
+    plan is accepted.
+    """
+    if not isinstance(value, dict):
+        raise ValueError("Invalid charging plan")
+    name = value.get("timezone", default)
+    zone = await dt_util.async_get_time_zone(name) if isinstance(name, str) and name else None
+    if zone is None:
+        raise ValueError("Unknown time zone in the overnight plan")
+    return zone
+
+
+def clean_plan(path, value, zone=None):
+    """Keep only validated configuration, never cached status or credentials.
+
+    A recharge plan takes the tzinfo its caller resolved with resolve_zone().
+    """
     keys = RECHARGE_KEYS if path == "recharge" else FREE_KEYS
     plan = {key: value[key] for key in keys if key in value}
     plan["id"] = int(number(plan.get("id", 0), 0, 4294967295))
     if path == "recharge":
+        if zone is None:
+            raise ValueError("Resolve the overnight plan's time zone first")
         plan.update(validate_recharge(plan))
-        plan["timezone"] = plan.get("timezone", timezone)
-        ZoneInfo(plan["timezone"])
+        plan["timezone"] = zone.key
         plan["grid_after_target"] = flag(plan.get("grid_after_target", 0))
     else:
         for key in ("enabled", "completed", "chargers"):
@@ -59,10 +79,11 @@ def local_epoch(day, seconds, zone, end=False):
     return (max(valid) if end else min(valid)) if valid else max(candidates)
 
 
-def recurring_window(plan, now):
+def recurring_window(plan, now, zone):
     if not plan.get("enabled"):
         return None
-    zone = ZoneInfo(plan.get("timezone", "Europe/London"))
+    if zone is None:
+        raise ValueError("The overnight plan's time zone is not loaded")
     today = datetime.fromtimestamp(now, zone).date()
     for day in (today, today - timedelta(days=1)):
         if not day_matches(plan["day"], day):
@@ -91,12 +112,12 @@ def schedule_row(plan, previous):
             "soc": plan["victron_soc"], "discharge": previous.get("discharge", 1)}
 
 
-def lease_decision(recurring, free, now, soc, global_cap, memo):
+def lease_decision(recurring, free, now, soc, global_cap, memo, zone):
     cap = global_cap if global_cap >= 0 else 5000
     phase = free_phase(free, now, memo.get("completed_id", 0))
     if phase == "active":
         return "free:" + str(free["id"]), min(free["charge_w"], cap)
-    window = recurring_window(recurring, now)
+    window = recurring_window(recurring, now, zone)
     # The ordinary native window handles the existing above-global-cap plan.
     # HA supplies only a temporary lower cap, preserving the native fallback.
     if window and recurring.get("victron") and recurring["victron_w"] < cap:
@@ -136,6 +157,8 @@ class ChargingAdapter:
         self.store = store
         self.battery_reader = battery_reader
         self.data = {"memo": {}}
+        # tzinfo of the stored overnight plan, resolved once by an async caller.
+        self.zone = None
         self.supported = False
         self.probed = False
         self.probe_at = self.peer_at = 0
@@ -161,20 +184,24 @@ class ChargingAdapter:
         if self.store is None:
             from homeassistant.helpers.storage import Store
             self.store = Store(self.hass, 1, "brain_zero_charging_" + self.entry.entry_id)
-        self.restore(await self.store.async_load())
+        await self.restore(await self.store.async_load())
         from homeassistant.helpers.event import async_track_time_interval
         self._stop = async_track_time_interval(self.hass, self._tick_event, timedelta(seconds=2))
         self.entry.async_on_unload(self.stop)
 
-    def restore(self, saved):
+    async def restore(self, saved):
         if not isinstance(saved, dict):
             return
-        self.data = deepcopy(saved)
-        if not isinstance(self.data.get("memo"), dict):
-            self.data["memo"] = {}
+        data = deepcopy(saved)
+        if not isinstance(data.get("memo"), dict):
+            data["memo"] = {}
+        zone = None
+        if "recharge" in data:
+            zone = await resolve_zone(data["recharge"], self.hass.config.time_zone)
         for path in ("recharge", "free-power"):
-            if path in self.data:
-                self.data[path] = clean_plan(path, self.data[path], self.hass.config.time_zone)
+            if path in data:
+                data[path] = clean_plan(path, data[path], zone)
+        self.data, self.zone = data, zone
         previous = self.data["memo"].get("lease_id")
         self.lease_id = previous if isinstance(previous, str) and re.fullmatch(r"[0-9a-f]{32}", previous) else None
 
@@ -207,7 +234,10 @@ class ChargingAdapter:
     async def capture_legacy(self, path, value):
         if not self.enabled or self.supported or path not in ("recharge", "free-power"):
             return
-        plan = clean_plan(path, value, self.hass.config.time_zone)
+        zone = await resolve_zone(value, self.hass.config.time_zone) if path == "recharge" else None
+        plan = clean_plan(path, value, zone)
+        if path == "recharge":
+            self.zone = zone
         if self.data.get(path) != plan:
             self.data[path] = plan
             await self.save()
@@ -303,7 +333,7 @@ class ChargingAdapter:
             soc = live_reading(self.c.snapshot.get("state", {}), "soc",
                                monotonic() - self.c.fetched.get("state", 0))
         desired, watts = lease_decision(recurring, free, now, soc,
-                                        settings.get("max_charge", 0), self.data["memo"])
+                                        settings.get("max_charge", 0), self.data["memo"], self.zone)
         if self.stopped:
             return
         lease_id = hashlib.sha256((self.c.identity + ":" + desired).encode()).hexdigest()[:32] if desired else None
@@ -364,7 +394,7 @@ class ChargingAdapter:
             value["phase"] = free_phase(value, now, self.data["memo"].get("completed_id", 0))
             value["active"] = int(value["phase"] == "active")
         else:
-            window = recurring_window(value, now)
+            window = recurring_window(value, now, self.zone)
             battery = self.battery.payload(now) if self.battery else {}
             state = self.c.snapshot.get("state", {})
             soc = battery.get("soc")
@@ -397,6 +427,8 @@ class ChargingAdapter:
         if all(before.get(key) == value for key, value in desired.items()):
             await self.save_peer("recharge", desired, before["id"])
             return
+        # The first plan takes Home Assistant's zone; resolve it before any write.
+        zone = await resolve_zone(desired, self.hass.config.time_zone)
         settings = (await self.api.get("ess"))["settings"]
         row = settings["schedules"][0]
         expected = self.data.get("mapped_slot") or schedule_row(before, row)
@@ -417,6 +449,7 @@ class ChargingAdapter:
             if actual["schedules"][0] != mapped or actual.get("schedule_grid_after_target", [0])[0] != grid:
                 raise ApiError("Native schedule readback did not match; no charger write was sent")
         self.data.update({"recharge": desired, "mapped_slot": mapped, "mapped_grid": grid})
+        self.zone = zone
         await self.save()
         await self.save_peer("recharge", desired, before["id"])
 
