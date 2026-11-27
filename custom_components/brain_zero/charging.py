@@ -15,7 +15,7 @@ from homeassistant.util import dt as dt_util
 
 from .api import ApiError
 from .battery_link import read_battery
-from .models import RECHARGE_FIELDS, flag, live_reading, number, validate_recharge
+from .models import RECHARGE_FIELDS, flag, live_reading, number, validate_recharge, validate_schedule
 
 OPTIONS = ("charging_adapter", "battery_link_host", "battery_link_token", "r4875_host", "r4875_token")
 RECHARGE_KEYS = (*RECHARGE_FIELDS, "id", "version", "timezone", "grid_after_target")
@@ -89,7 +89,7 @@ def recurring_window(plan, now, zone):
         if not day_matches(plan["day"], day):
             continue
         start = local_epoch(day, plan["start"], zone)
-        end_day = day + timedelta(days=plan["end"] < plan["start"])
+        end_day = day + timedelta(days=plan["end"] <= plan["start"])
         end = local_epoch(end_day, plan["end"], zone, True)
         if start <= now < end:
             return {"day": day.isoformat(), "start": start, "end": end}
@@ -107,8 +107,12 @@ def free_phase(plan, now, completed_id=0):
 
 
 def schedule_row(plan, previous):
-    return {"on": int(bool(plan["enabled"] and plan["victron"])), "day": plan["day"],
-            "start": plan["start"], "duration": (plan["end"] - plan["start"]) % 86400,
+    on = int(bool(plan["enabled"] and plan["victron"]))
+    duration = (plan["end"] - plan["start"]) % 86400
+    if duration == 0 and (on or previous.get("duration") == 86400):
+        duration = 86400
+    return {"on": on, "day": plan["day"],
+            "start": plan["start"], "duration": duration,
             "soc": plan["victron_soc"], "discharge": previous.get("discharge", 1)}
 
 
@@ -169,6 +173,8 @@ class ChargingAdapter:
         self.lock = asyncio.Lock()
         self.lease_id = None
         self.last_lease = 0
+        self.native_read_at = None
+        self.peer_retry_at = 0
         self._stop = None
         self.stopped = False
         self.topic = None
@@ -275,6 +281,8 @@ class ChargingAdapter:
         await self.probe()
         if not self.active:
             return
+        if self.data.get("recharge") and (self.native_read_at is None or monotonic() - self.native_read_at > 30):
+            await self.observe_schedule((await self.api.get("ess"))["settings"])
         now = time()
         host, key = self.options.get("battery_link_host"), self.options.get("battery_link_token")
         if host and key:
@@ -348,6 +356,62 @@ class ChargingAdapter:
         if previous_memo != self.data["memo"]:
             await self.save()
 
+        if "pending_recharge" in self.data and monotonic() >= self.peer_retry_at:
+            self.peer_retry_at = monotonic() + 30
+            await self.sync_recharge_peer()
+
+    async def observe_schedule(self, settings):
+        """Import a fresh MQTT readback of slot 1 under the adapter lock."""
+        row = validate_schedule(settings["schedules"][0])
+        grid = flag(settings.get("schedule_grid_after_target", [0])[0])
+        before = self.data.get("recharge")
+        self.native_read_at = monotonic()
+        if not before:
+            # A fresh install has no external charger plan to migrate.
+            before = {k: v for k, v in self.view("recharge").items() if k in RECHARGE_KEYS}
+            before["victron_w"] = 5000  # A newly discovered slot has no separate HA power cap.
+        if row == self.data.get("mapped_slot") and grid == self.data.get("mapped_grid"):
+            return
+        desired = {**before, "start": row["start"], "end": (row["start"] + row["duration"]) % 86400,
+                   "day": row["day"], "victron_soc": row["soc"], "grid_after_target": grid}
+        if not row["duration"] and before["r4875"]:
+            # An empty MultiPlus slot supplies no charging times for the parallel charger.
+            desired.update(start=before["start"], end=before["end"], day=before["day"])
+        if row["on"]:
+            desired.update(enabled=1, victron=1)
+        elif before["enabled"] and before["victron"]:
+            if before["r4875"]:
+                desired["victron"] = 0
+            else:
+                desired["enabled"] = 0
+        if self.zone is None:
+            self.zone = await resolve_zone(desired, self.hass.config.time_zone)
+        self.data.update(mapped_slot=row, mapped_grid=grid)
+        if desired != before or "recharge" not in self.data:
+            desired["id"] = max(int(time()), before["id"] + 1)
+            self.data["recharge"] = desired
+            if self.options.get("r4875_host"):
+                self.data.setdefault("pending_recharge", {"base": before["id"]})
+                self.peer_retry_at = 0
+        await self.save()
+
+    async def sync_recharge_peer(self):
+        pending = self.data["pending_recharge"]
+        desired = self.data["recharge"]
+        # An earlier write may have reached the charger before its reply was lost.
+        current = await self.peer_request("recharge") if self.options.get("r4875_host") else {}
+        expected = pending["base"]
+        if current.get("id") == pending.get("sent") and "sent" in pending:
+            expected = current["id"]
+        if current:
+            check_peer_revision("recharge", desired, current, expected)
+        if pending.get("sent") != desired["id"] or pending["base"] != expected:
+            pending.update(base=expected, sent=desired["id"])
+            await self.save()
+        await self.save_peer("recharge", desired, expected)
+        del self.data["pending_recharge"]
+        await self.save()
+
     async def peer_request(self, path, fields=None):
         from homeassistant.helpers.aiohttp_client import async_get_clientsession
         host, key = self.options.get("r4875_host"), self.options.get("r4875_token")
@@ -419,28 +483,29 @@ class ChargingAdapter:
             return await self._set_overnight(fields, expected_id)
 
     async def _set_overnight(self, fields, expected_id=None):
+        settings = (await self.api.get("ess"))["settings"]
+        await self.observe_schedule(settings)
         before = self.view("recharge")
         if expected_id is not None and int(expected_id) != before["id"]:
             raise ApiError("The overnight schedule changed while editing. Reload before saving")
         desired = {**{key: before[key] for key in RECHARGE_KEYS if key in before},
                    **validate_recharge({**before, **fields})}
         if all(before.get(key) == value for key, value in desired.items()):
-            await self.save_peer("recharge", desired, before["id"])
+            if "pending_recharge" in self.data:
+                await self.sync_recharge_peer()
+            else:
+                await self.save_peer("recharge", desired, before["id"])
             return
         # The first plan takes Home Assistant's zone; resolve it before any write.
         zone = await resolve_zone(desired, self.hass.config.time_zone)
-        settings = (await self.api.get("ess"))["settings"]
         row = settings["schedules"][0]
-        expected = self.data.get("mapped_slot") or schedule_row(before, row)
-        if row != expected:
-            raise ApiError("Scheduled charge level 1 changed. Reload and review it before changing the overnight plan")
         desired["id"] = max(int(time()), before["id"] + 1)
         mapped = schedule_row(desired, row)
+        if not mapped["on"] and not row["duration"] and not {"start", "end", "day"}.intersection(fields):
+            mapped.update(start=row["start"], duration=0, day=row["day"])
         changes = {"s1_" + key: value for key, value in mapped.items() if row.get(key) != value}
         grid = int(bool(desired.get("grid_after_target", 0)))
         old_grid = settings.get("schedule_grid_after_target", [0])[0]
-        if old_grid != self.data.get("mapped_grid", int(bool(before.get("grid_after_target", 0)))):
-            raise ApiError("Scheduled charge level 1 grid setting changed. Review it before changing the overnight plan")
         if grid != old_grid:
             changes["s1_grid_after_target"] = grid
         if changes:
@@ -450,8 +515,9 @@ class ChargingAdapter:
                 raise ApiError("Native schedule readback did not match; no charger write was sent")
         self.data.update({"recharge": desired, "mapped_slot": mapped, "mapped_grid": grid})
         self.zone = zone
+        self.data.setdefault("pending_recharge", {"base": before["id"]})
         await self.save()
-        await self.save_peer("recharge", desired, before["id"])
+        await self.sync_recharge_peer()
 
     async def set_free(self, cancel=False, fields=None):
         async with self.lock:

@@ -24,7 +24,7 @@ SERVICE_FIELDS = {
     "set_ess": {"run": bool, "mode": int, "min_soc": float, "grid_setpoint": int, "max_charge": int,
                 "max_discharge": int, "max_feed_in": int, "max_import": int, "always_peak_shave": bool,
                 "dc_pv_feed_in": bool, "ext_no_charge": bool, "ext_no_feed_in": bool, "safety_max": int},
-    "set_schedule": {"slot": int, "on": bool, "day": int, "start": str, "duration": int, "soc": int, "discharge": bool},
+    "set_schedule": {"slot": int, "on": bool, "day": int, "start": str, "duration": int, "soc": int, "discharge": bool, "grid_after_target": bool},
     "set_schedules": {"windows": list, "base": list},
     "set_overnight": {"enabled": bool, "day": int, "start": str, "end": str, "victron": bool, "r4875": bool,
                       "victron_w": int, "r4875_w": int, "victron_soc": int, "r4875_soc": int, "base_id": int},

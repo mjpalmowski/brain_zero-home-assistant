@@ -263,9 +263,10 @@ async def test_explicit_overnight_edit_uses_native_slot_cas_without_changing_glo
     assert controller.posts == [("ess", {"s1_soc": 45})]
     assert controller.settings["max_charge"] == 2500
     assert len(calls) == 1
+    stale_revision = bridge.data["recharge"]["id"]
     controller.settings["schedules"][0]["soc"] = 46
     with pytest.raises(api.ApiError, match="changed"):
-        await bridge.set_overnight({"victron_soc": 50})
+        await bridge.set_overnight({"victron_soc": 50}, stale_revision)
     assert len(controller.posts) == 1
 
 
@@ -587,3 +588,70 @@ async def test_first_overnight_plan_resolves_home_assistant_zone_before_writing(
     assert bridge.data["recharge"]["timezone"] == "Europe/London"
     assert bridge.zone.key == "Europe/London"
     assert controller.posts and controller.posts[0][0] == "ess"
+
+
+@run_async
+async def test_web_target_replaces_ha_copy_before_lease_and_ha_edit_merges(monkeypatch):
+    bridge, controller, _, store = adapter()
+    bridge.data["recharge"], bridge.zone = deepcopy(NIGHT), LONDON
+    controller.unified = True
+    controller.settings.update(max_charge=3001)
+    bridge.c.snapshot["ess"]["settings"]["max_charge"] = 3001
+    row = controller.settings["schedules"][0]
+    row.update(soc=60, discharge=0)
+    bridge.c.snapshot["state"] = {"multi_age_s": 0, "soc": [45, 0]}
+    bridge.c.fetched["state"] = charging.monotonic()
+    monkeypatch.setattr(charging, "time", lambda: utc("2026-11-27T23:45:00+00:00"))
+    await bridge.tick()
+    assert bridge.view("recharge")["victron_soc"] == 60
+    assert bridge.view("recharge")["r4875_soc"] == 100
+    assert ("ess", {"s1_soc": 40}) not in controller.posts
+    assert [f["charge_w"] for p, f in controller.posts if p == "ess/lease"] == [3000]
+    assert store.saved[-1]["recharge"]["victron_soc"] == 60
+    async def peer(*args):
+        pass
+    bridge.save_peer = peer
+    row.update(day=8, start=85800, duration=20700)
+    controller.settings["schedule_grid_after_target"][0] = 0
+    await bridge.set_overnight({"victron_soc": 62})
+    assert [f for p, f in controller.posts if p == "ess"] == [{"s1_soc": 62}]
+    plan = bridge.view("recharge")
+    assert (plan["day"], plan["start"], plan["end"], plan["grid_after_target"]) == (8, 85800, 20100, 0)
+    saved = len(store.saved)
+    await bridge.observe_schedule(controller.settings)
+    assert len(store.saved) == saved and row["discharge"] == 0
+
+
+@run_async
+async def test_web_edit_retries_peer_after_restart_without_writing_controller():
+    bridge, controller, _, store = adapter()
+    bridge.data["recharge"], bridge.zone = deepcopy(NIGHT), LONDON
+    bridge.options["r4875_host"] = "charger.local"
+    controller.settings["schedules"][0]["soc"] = 60
+    await bridge.observe_schedule(controller.settings)
+    peer = deepcopy(NIGHT)
+    async def request(path, fields=None):
+        if fields:
+            peer.update(fields)
+            raise TimeoutError
+        return deepcopy(peer)
+    bridge.peer_request = request
+    with pytest.raises(TimeoutError):
+        await bridge.sync_recharge_peer()
+    recovered, _, _, _ = adapter()
+    recovered.options.update(bridge.options)
+    recovered.peer_request = request
+    await recovered.restore(store.saved[-1])
+    await recovered.sync_recharge_peer()
+    assert peer["victron_soc"] == 60 and peer["r4875_soc"] == 100
+    assert "pending_recharge" not in recovered.data and controller.posts == []
+
+
+@run_async
+async def test_import_new_native_plan_has_no_unrequested_charge_cap():
+    bridge, controller, _, _ = adapter()
+    await bridge.observe_schedule(controller.settings)
+    plan = bridge.data["recharge"]
+    assert plan["victron_soc"] == 40 and plan["victron"]
+    assert charging.lease_decision(plan, EMPTY, utc("2026-11-27T23:45:00+00:00"), 10,
+                                   3001, {}, LONDON) == (None, 0)

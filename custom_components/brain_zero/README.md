@@ -122,10 +122,11 @@ cannot make a new field fail replay validation. The SOC-aligned entity requires
 the controller's fresh post-broadcast inverter readback, rather than a transmit
 echo.
 
-Explicit overnight-plan edits compare the current native scheduled charge level
-1 against the last mapped plan, change only that slot and its grid-after-target
-flag, and verify readback. Other schedules and the global charge limit stay under
-their existing controls. The native overnight window remains the fallback when
+The overnight MultiPlus plan follows scheduled charge level 1. An edit in the
+device web app reaches Home Assistant on its next ESS refresh. An edit in Home
+Assistant updates the device over MQTT and is confirmed by readback. The plan
+shares the times, day, MultiPlus target and grid-after-target setting. The
+external charger's power and SOC target are configured separately. The native overnight window remains the fallback when
 Home Assistant is offline. A lower requested overnight power cap uses a temporary
 ESS lease; the controller's global cap still applies. At the target, the lease
 can hold loads on grid until the window ends. Plans use their saved local time

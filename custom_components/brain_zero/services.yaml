@@ -210,6 +210,10 @@ set_schedule:
       required: false
       selector:
         boolean: {}
+    grid_after_target:
+      name: Supply loads from grid after target
+      selector:
+        boolean: {}
 set_overnight:
   name: Set overnight charging
   description: Update the local overnight plan and wait for both-controller confirmation.

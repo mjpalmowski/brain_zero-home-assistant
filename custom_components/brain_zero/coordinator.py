@@ -16,7 +16,7 @@ from .models import (BUS_ACTIONS, CHARGER_FIELDS, CHARGER_SCALES, DAYS, DOMAIN,
                      validate_schedule)
 
 _LOGGER = logging.getLogger(__name__)
-PERIODS = {"ess": 30, "inverter": 15, "recharge": 15, "free-power": 30}
+PERIODS = {"ess": 10, "inverter": 15, "recharge": 15, "free-power": 30}
 
 
 class BrainCoordinator(DataUpdateCoordinator):
@@ -40,6 +40,11 @@ class BrainCoordinator(DataUpdateCoordinator):
         try:
             if self.charging and self.charging.active and endpoint in ("recharge", "free-power"):
                 data = self.charging.view(endpoint)
+            elif self.charging and self.charging.active and endpoint == "ess":
+                async with self.charging.lock:
+                    data = await self.api.get(endpoint)
+                    await self.charging.observe_schedule(data["settings"])
+                    self.snapshot["recharge"] = self.charging.view("recharge")
             else:
                 data = await self.api.get(endpoint)
         except SiteFeatureUnavailable:
@@ -162,6 +167,9 @@ class BrainCoordinator(DataUpdateCoordinator):
             rows = data.get("settings", {}).get("schedules", [])
             if spec.slot >= len(rows):
                 return None
+            if field == "grid_after_target":
+                flags = data.get("settings", {}).get("schedule_grid_after_target", [])
+                return flags[spec.slot] if len(flags) > spec.slot else None
             value = rows[spec.slot].get(field)
             if field == "day" and isinstance(value, int) and 0 <= value <= 10:
                 return DAYS[value]
@@ -261,13 +269,24 @@ class BrainCoordinator(DataUpdateCoordinator):
 
     async def set_schedule(self, slot, fields):
         slot = int(number(slot, 1, 5)) - 1
-        if not fields or set(fields) - {"on", "day", "start", "duration", "soc", "discharge"}:
+        if not fields or set(fields) - {"on", "day", "start", "duration", "soc", "discharge", "grid_after_target"}:
             raise ValueError("Unsupported schedule field")
-        current = (await self.fetch("ess"))["settings"]["schedules"][slot]
+        def read_row(settings):
+            row = dict(settings["schedules"][slot])
+            if "grid_after_target" in fields:
+                flags = settings.get("schedule_grid_after_target", [])
+                if slot >= len(flags):
+                    raise ApiError("This controller does not report the grid-after-target setting")
+                row["grid_after_target"] = flags[slot]
+            return row
+
+        current = read_row((await self.fetch("ess"))["settings"])
         requested = validate_schedule({**current, **fields})
+        if "grid_after_target" in fields:
+            requested["grid_after_target"] = flag(fields["grid_after_target"])
         if requested != current:
             await self.api.post("ess", {f"s{slot+1}_{k}": requested[k] for k in fields if current.get(k) != requested[k]})
-        actual = (await self.fetch("ess"))["settings"]["schedules"][slot]
+        actual = read_row((await self.fetch("ess"))["settings"])
         if any(actual.get(k) != requested[k] for k in fields):
             raise ApiError("Schedule did not match saved readback")
 
@@ -275,18 +294,34 @@ class BrainCoordinator(DataUpdateCoordinator):
         if not isinstance(windows, list) or len(windows) != 5 or not isinstance(base, list) or len(base) != 5:
             raise ValueError("Supply five schedules and their original readback")
         keys = {"on", "day", "start", "duration", "soc", "discharge"}
-        if any(not isinstance(row, dict) or set(row) != keys for row in windows + base):
-            raise ValueError("Each schedule must contain exactly the six supported fields")
+        if any(not isinstance(row, dict) or set(row) not in (keys, keys | {"grid_after_target"}) for row in windows + base):
+            raise ValueError("Invalid schedule fields")
         desired = [validate_schedule(row) for row in windows]
         original = [validate_schedule(row) for row in base]
-        before = (await self.fetch("ess"))["settings"]["schedules"]
+        def read_rows(settings):
+            rows = [dict(row) for row in settings["schedules"]]
+            flags = settings.get("schedule_grid_after_target", [])
+            for i, row in enumerate(rows):
+                if "grid_after_target" in base[i]:
+                    if i >= len(flags):
+                        raise ApiError("This controller does not report the grid-after-target setting")
+                    row["grid_after_target"] = flags[i]
+            return rows
+
+        for i, (old, new) in enumerate(zip(base, windows)):
+            if ("grid_after_target" in old) != ("grid_after_target" in new):
+                raise ValueError("Supply the original grid-after-target value before editing it")
+            if "grid_after_target" in old:
+                original[i]["grid_after_target"] = flag(old["grid_after_target"])
+                desired[i]["grid_after_target"] = flag(new["grid_after_target"])
+        before = read_rows((await self.fetch("ess"))["settings"])
         if before != original:
             raise ApiError("The saved schedules changed while editing. Reload before saving")
         changes = {f"s{i+1}_{key}": value for i, row in enumerate(desired)
                    for key, value in row.items() if before[i].get(key) != value}
         if changes:
             await self.api.post("ess", changes)
-        if (await self.fetch("ess"))["settings"]["schedules"] != desired:
+        if read_rows((await self.fetch("ess"))["settings"]) != desired:
             raise ApiError("Schedules did not match saved readback")
 
     async def set_overnight(self, fields, expected_id=None):

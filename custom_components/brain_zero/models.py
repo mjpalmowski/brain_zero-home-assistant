@@ -125,7 +125,8 @@ def build_specs():
     for slot in range(5):
         for field, label, kind in (("on", "Enabled", "switch"), ("day", "Day", "select"),
                                    ("start", "Start", "time"), ("duration", "Duration", "number"),
-                                   ("soc", "Target SOC", "number"), ("discharge", "Allow discharge", "switch")):
+                                   ("soc", "Target SOC", "number"), ("discharge", "Allow discharge", "switch"),
+                                   ("grid_after_target", "Supply loads from grid after target", "switch")):
             specs.append(Spec(f"schedule_{slot+1}_{field}", f"Schedule {slot+1}: {label}", kind, "schedule", field,
                               unit="min" if field == "duration" else "%" if field == "soc" else None,
                               maximum=1440 if field == "duration" else 100, options=DAYS if field == "day" else (), slot=slot))
@@ -203,8 +204,8 @@ def validate_recharge(data):
     out["start"], out["end"] = seconds(out["start"]), seconds(out["end"])
     for key, hi in (("victron_w", 5000), ("r4875_w", 10000), ("victron_soc", 100), ("r4875_soc", 100)):
         out[key] = int(number(out[key], 0, hi))
-    if out["start"] == out["end"] or (out["enabled"] and not (out["victron"] or out["r4875"])):
-        raise ValueError("Choose different start/end times and at least one charger when enabled")
+    if out["enabled"] and not (out["victron"] or out["r4875"]):
+        raise ValueError("Choose at least one charger when enabled")
     return out
 
 
