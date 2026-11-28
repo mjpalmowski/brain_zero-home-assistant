@@ -607,6 +607,17 @@ def test_controller_restart_requires_identity_new_boot_and_sends_once(monkeypatc
     asyncio.run(run())
 
 
+def test_live_model_limits_apply_to_ess_and_charging_plans():
+    limits = {"grid_w": 5000, "discharge_w": 4000, "charge_w": 3500}
+    snapshot = {"ess": {"limits": limits}}
+    assert models.electrical_range(snapshot, "ess", "max_discharge") == (0, 4000)
+    assert models.electrical_range(snapshot, "ess", "grid_setpoint") == (-5000, 5000)
+    for source, field in (("ess", "max_charge"), ("recharge", "victron_w"), ("draft", "charge_w")):
+        assert models.electrical_range(snapshot, source, field) == (0, 3500)
+        assert models.electrical_range({"ess": {"limits": {}}}, source, field) == (0, -1)
+        assert models.electrical_range({"ess": {}}, source, field) is None
+
+
 def test_grid_after_target_entity_and_batch_save():
     async def run():
         c = new_coordinator()

@@ -14,7 +14,7 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .models import DOMAIN, LIMITS, SPECS
+from .models import DOMAIN, LIMITS, SPECS, electrical_range
 
 
 class BrainEntity(CoordinatorEntity):
@@ -30,10 +30,12 @@ class BrainEntity(CoordinatorEntity):
             self._attr_entity_category = EntityCategory.DIAGNOSTIC if spec.kind in ("sensor", "binary_sensor") else EntityCategory.CONFIG
         group = spec.group
         names = {"controller": "brain_zero", "inverter": "brain_zero MultiPlus-II", "battery": "brain_zero PACE battery"}
+        state = coordinator.snapshot.get("state", {})
+        inverter = state.get("multiplus_ii") or state.get("electrical_model") or {}
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, f"{coordinator.identity}_{group}")},
             name=names[group], manufacturer={"controller": "mjpalmowski", "inverter": "Victron Energy", "battery": "PACE"}[group],
-            model={"controller": "brain_zero S3", "inverter": "MultiPlus-II 48/5000/70-50", "battery": "PACE CAN battery monitor"}[group],
+            model={"controller": "brain_zero S3", "inverter": inverter.get("name", "VE.Bus inverter"), "battery": "PACE CAN battery monitor"}[group],
             configuration_url=coordinator.api.url + ("/inverter" if group == "inverter" else "/"),
             **({"serial_number": coordinator.identity} if group == "controller" else {"via_device_id": coordinator.controller_device_id}),
         )
@@ -90,6 +92,21 @@ class BrainNumber(BrainEntity, NumberEntity):
         self._attr_native_unit_of_measurement = spec.unit
         self._attr_device_class = spec.device_class
         self._attr_mode = NumberMode.BOX
+
+    @property
+    def available(self):
+        bounds = electrical_range(self.coordinator.snapshot, self.spec.source, self.spec.field)
+        return super().available and (bounds is None or bounds[1] >= bounds[0])
+
+    @property
+    def native_min_value(self):
+        bounds = electrical_range(self.coordinator.snapshot, self.spec.source, self.spec.field)
+        return self.spec.minimum if bounds is None else bounds[0]
+
+    @property
+    def native_max_value(self):
+        bounds = electrical_range(self.coordinator.snapshot, self.spec.source, self.spec.field)
+        return self.spec.maximum if bounds is None else max(bounds)
 
     @property
     def native_value(self):

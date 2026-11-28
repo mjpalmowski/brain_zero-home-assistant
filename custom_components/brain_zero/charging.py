@@ -340,8 +340,13 @@ class ChargingAdapter:
         if soc is None:
             soc = live_reading(self.c.snapshot.get("state", {}), "soc",
                                monotonic() - self.c.fetched.get("state", 0))
+        # Older controllers publish no limits object. Newer ones report a
+        # negative ceiling while identification is pending.
+        model_cap = self.c.snapshot.get("ess", {}).get("limits", {}).get("charge_w", 5000)
+        saved_cap = settings.get("max_charge", 0)
+        cap = max(0, model_cap) if saved_cap < 0 else max(0, min(model_cap, saved_cap))
         desired, watts = lease_decision(recurring, free, now, soc,
-                                        settings.get("max_charge", 0), self.data["memo"], self.zone)
+                                        cap, self.data["memo"], self.zone)
         if self.stopped:
             return
         lease_id = hashlib.sha256((self.c.identity + ":" + desired).encode()).hexdigest()[:32] if desired else None
@@ -547,7 +552,7 @@ class ChargingAdapter:
             if not 1767225600 <= start < end or end <= time() or start > time() + 366 * 86400 or end - start > 86400:
                 raise ValueError("Use a future dated window lasting up to 24 hours")
             charge = int(desired["charge_w"])
-            if not 0 <= charge <= 5000 or desired["chargers"] not in (0, 1, False, True):
+            if not 0 <= charge <= self.c.snapshot.get("ess", {}).get("limits", {}).get("charge_w", 5000) or desired["chargers"] not in (0, 1, False, True):
                 raise ValueError("Invalid free-power charge settings")
             desired = {"version": 1, "start": start, "end": end, "charge_w": charge,
                        "chargers": int(bool(desired["chargers"])), "enabled": 1, "completed": 0}

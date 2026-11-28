@@ -52,7 +52,7 @@ def build_specs():
         Spec("ac_input_reason", "AC input control reason", "sensor", "ac_input", "reason", "inverter"),
         Spec("ignore_remaining", "Ignore AC remaining", "sensor", "ac_input", "remaining_s", "inverter", "s", "duration"),
         Spec("reconnect_soc", "Grid reconnect SOC", "number", "ac_input", "reconnect_soc", "inverter", "%", minimum=0, maximum=95),
-        Spec("reconnect_voltage", "Grid reconnect voltage", "number", "ac_input", "reconnect_v", "inverter", "V", minimum=48, maximum=56, step=.1),
+        Spec("reconnect_voltage", "Grid reconnect voltage", "number", "ac_input", "reconnect_v", "inverter", "V", maximum=0, step=.1),
         Spec("ignore_minutes", "Ignore AC duration", "number", "ac_input", "minutes", "inverter", "min", minimum=1, maximum=240),
     ))
     for key, label, field, unit, cls in (
@@ -114,14 +114,14 @@ def build_specs():
         specs.append(Spec(field, name + " limit", "number", "ess", field, unit="W"))
         specs.append(Spec(field + "_enabled", name + " limit enabled", "switch", "ess", field))
     specs.append(Spec("inverter_mode", "Operating mode", "select", "inverter", "mode_name", "inverter", options=INVERTER_MODES))
-    specs.append(Spec("input_limit", "AC input current limit", "number", "inverter", "current_a", "inverter", "A", "current", maximum=50, step=.1))
-    for field, name, unit, maximum, step in (
-        ("charge_current", "Stored charge current", "A", 70, 1),
-        ("absorption_voltage", "Absorption voltage", "V", 64, .01),
-        ("float_voltage", "Float voltage", "V", 64, .01),
+    specs.append(Spec("input_limit", "AC input current limit", "number", "inverter", "current_a", "inverter", "A", "current", maximum=0, step=.1))
+    for field, name, unit, step in (
+        ("charge_current", "Stored charge current", "A", 1),
+        ("absorption_voltage", "Absorption voltage", "V", .01),
+        ("float_voltage", "Float voltage", "V", .01),
     ):
         specs.append(Spec(field, name, "number", "charger", field, "inverter", unit,
-                          minimum=0 if field == "charge_current" else 48, maximum=maximum, step=step))
+                          maximum=0, step=step))
     for slot in range(5):
         for field, label, kind in (("on", "Enabled", "switch"), ("day", "Day", "select"),
                                    ("start", "Start", "time"), ("duration", "Duration", "number"),
@@ -164,6 +164,32 @@ def build_specs():
 
 SPECS = build_specs()
 BY_KEY = {s.key: s for s in SPECS}
+
+
+def electrical_range(snapshot, source, field):
+    """Return firmware bounds. None preserves older ESS protocol limits."""
+    ess = snapshot.get("ess", {})
+    if source == "ess" and field in {"grid_setpoint", *LIMITS}:
+        if "limits" not in ess:
+            return None
+        key = {"max_charge": "charge_w", "max_discharge": "discharge_w"}.get(field, "grid_w")
+        high = ess["limits"].get(key, -1)
+        return (-high if field == "grid_setpoint" and high >= 0 else 0, high)
+    if (source == "recharge" and field == "victron_w") or (source in ("draft", "free-power") and field == "charge_w"):
+        return electrical_range(snapshot, "ess", "max_charge")
+    if source == "inverter" and field == "current_a":
+        return (0, snapshot.get("inverter", {}).get("maximum_a", -1))
+    if source in ("charger", "assist"):
+        p = next((p for p in snapshot.get(source, {}).get("parameters", [])
+                  if p.get("key") == field and p.get("supported")), {})
+        return (p.get("minimum", 0), p.get("maximum", -1))
+    if source == "ac_input" and field == "reconnect_v":
+        ac = snapshot.get("state", {}).get("ac_input", {})
+        if "reconnect_min_v" in ac:
+            return (ac["reconnect_min_v"], ac["reconnect_max_v"] or -1)
+        # Older firmware only qualified reconnect writes for this exact identity.
+        return (48, 56) if ac.get("transport", {}).get("firmware") == 2623563 else (0, -1)
+    return None
 
 
 def number(value, lo, hi, step=1):

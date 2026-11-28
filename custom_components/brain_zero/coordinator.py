@@ -10,7 +10,7 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .api import ApiError, SiteFeatureUnavailable
-from .models import (BUS_ACTIONS, CHARGER_FIELDS, CHARGER_SCALES, DAYS, DOMAIN,
+from .models import (electrical_range, BUS_ACTIONS, CHARGER_FIELDS, CHARGER_SCALES, DAYS, DOMAIN,
                      INVERTER_MODES, LIMITS, MODES, RECHARGE_FIELDS, flag,
                      live_reading, number, path, seconds, validate_recharge,
                      validate_schedule)
@@ -133,6 +133,10 @@ class BrainCoordinator(DataUpdateCoordinator):
         self.hass.config_entries.async_update_entry(self.entry, options={**self.entry.options,
             "limit_presets": self.presets, "free_power_draft": self.draft, "free_power_base": self.draft_base})
 
+    def ess_max(self, field):
+        bounds = electrical_range(self.snapshot, "ess", field)
+        return 5000 if bounds is None else bounds[1]
+
     def value(self, spec):
         source, field = spec.source, spec.field
         if source in ("ac_input", "pv_disable"):
@@ -161,7 +165,7 @@ class BrainCoordinator(DataUpdateCoordinator):
             if field in LIMITS:
                 if value is None:
                     return None
-                return value >= 0 if spec.kind == "switch" else value if value >= 0 else self.presets.get(field, 5000)
+                return value >= 0 if spec.kind == "switch" else value if value >= 0 else min(self.presets.get(field, self.ess_max(field)), self.ess_max(field))
             return MODES[value] if field == "mode" and isinstance(value, int) and 0 <= value < 4 else value
         if source == "schedule":
             rows = data.get("settings", {}).get("schedules", [])
@@ -241,8 +245,8 @@ class BrainCoordinator(DataUpdateCoordinator):
             elif key == "mode":
                 checked[key] = int(number(value, 0, 3))
             else:
-                checked[key] = number(value, -5000 if key == "grid_setpoint" else -1 if key in LIMITS else 0,
-                                      100 if key == "min_soc" else 5000, .1 if key == "min_soc" else 1)
+                checked[key] = number(value, -self.ess_max(key) if key == "grid_setpoint" else -1 if key in LIMITS else 0,
+                                      100 if key == "min_soc" else self.ess_max(key), .1 if key == "min_soc" else 1)
         before = (await self.fetch("ess"))["settings"]
         if any(before.get(k) != v for k, v in checked.items()):
             await self.api.post("ess", checked)
@@ -258,10 +262,13 @@ class BrainCoordinator(DataUpdateCoordinator):
             flag(value)
             if before[spec.field] >= 0:
                 self.presets[spec.field] = before[spec.field]
-            target = self.presets.get(spec.field, 5000) if value else -1
+            maximum = self.ess_max(spec.field)
+            if value and maximum < 0:
+                raise ApiError("Waiting for the inverter range")
+            target = min(self.presets.get(spec.field, maximum), maximum) if value else -1
             await self.set_ess({spec.field: target})
         else:
-            target = number(value, 0, 5000)
+            target = number(value, 0, self.ess_max(spec.field))
             self.presets[spec.field] = target
             if before[spec.field] >= 0:
                 await self.set_ess({spec.field: target})
@@ -325,6 +332,8 @@ class BrainCoordinator(DataUpdateCoordinator):
             raise ApiError("Schedules did not match saved readback")
 
     async def set_overnight(self, fields, expected_id=None):
+        if fields and "victron_w" in fields:
+            number(fields["victron_w"], 0, self.ess_max("max_charge"))
         if not fields or set(fields) - set(RECHARGE_FIELDS):
             raise ValueError("Unsupported overnight setting")
         if self.charging and self.charging.active:
@@ -358,7 +367,7 @@ class BrainCoordinator(DataUpdateCoordinator):
                 return
             expected = INVERTER_MODES.index(value) + 4
         elif key == "ac_input_limit":
-            value = number(value, 0, 50, .1)
+            value = number(value, 0, view.get("maximum_a", -1), .1)
             if not view.get("current_adjustable") or value > view.get("maximum_a", -1) or (value and value < view.get("minimum_a", 0)):
                 raise ValueError("Current is outside the inverter's adjustable range")
             if view.get("current_a") == value:
@@ -419,8 +428,8 @@ class BrainCoordinator(DataUpdateCoordinator):
             p = params.get(key, {})
             if not p.get("supported") or p.get("value") is None or not 0 <= p.get("age_s", -1) < 120:
                 raise ApiError("Fresh supported charger metadata is required")
-            hi = min(70 if key == "charge_current" else 64, p["maximum"])
-            lo = max(0 if key == "charge_current" else 48, p["minimum"])
+            hi = p["maximum"]
+            lo = p["minimum"]
             desired[key] = number(fields.get(key, p["value"]), lo, hi, 1 / scale)
             expected.append(p["raw"])
         if desired["float_voltage"] > desired["absorption_voltage"]:
@@ -452,7 +461,7 @@ class BrainCoordinator(DataUpdateCoordinator):
                 raise ValueError("Unsupported free-power setting")
             desired = {"start": int(number(desired["start"], 1767225600, 4294967295)),
                        "end": int(number(desired["end"], 1767225600, 4294967295)),
-                       "charge_w": int(number(desired["charge_w"], 0, 5000)), "chargers": flag(desired["chargers"])}
+                       "charge_w": int(number(desired["charge_w"], 0, self.ess_max("max_charge"))), "chargers": flag(desired["chargers"])}
             if desired["start"] >= desired["end"] or desired["end"] - desired["start"] > 86400:
                 raise ValueError("Use a dated window lasting up to 24 hours")
             await self.api.post("free-power", {"base_id": before["id"], **desired})
@@ -546,7 +555,8 @@ class BrainCoordinator(DataUpdateCoordinator):
         if config_fields:
             desired = {**settings, **{k: fields[k] for k in config_fields}}
             desired = {"reconnect_soc": number(desired["reconnect_soc"], 0, 95),
-                       "reconnect_v": number(desired["reconnect_v"], 48, 56, .1),
+                       "reconnect_v": (number(desired["reconnect_v"], *electrical_range({"state": {"ac_input": before}}, "ac_input", "reconnect_v"), .1)
+                                       if "reconnect_v" in config_fields else settings["reconnect_v"]),
                        "minutes": int(number(desired["minutes"], 1, 240))}
             if desired != settings:
                 await self.api.post("ac-input/settings", {**desired, "base": revision})
@@ -616,7 +626,7 @@ class BrainCoordinator(DataUpdateCoordinator):
                 if field == "chargers":
                     value_checked = flag(value)
                 else:
-                    value_checked = int(number(value, 0, 5000)) if field == "charge_w" else int(number(value, 1767225600, 4294967295))
+                    value_checked = int(number(value, 0, self.ess_max("max_charge"))) if field == "charge_w" else int(number(value, 1767225600, 4294967295))
                 self.draft[field] = value_checked
                 self.save_options()
                 return
