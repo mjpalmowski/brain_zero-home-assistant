@@ -21,7 +21,9 @@ Each change reports whether it was confirmed, and writes are never retried autom
 
 ## Install
 
-**With HACS** (the Marketplace, built into Home Assistant from 2026.11): open the menu, choose **Custom repositories**, add `https://github.com/mjpalmowski/brain_zero-home-assistant` as an **Integration**, download **brain_zero** and restart Home Assistant.
+In Home Assistant 2026.11 or later, open **Settings → Marketplace**, search for **brain_zero**, and select the integration from `mjpalmowski/brain_zero-home-assistant`. Select **Install** and restart Home Assistant if prompted.
+
+On Home Assistant 2026.10 with HACS installed, open **HACS**, search for **brain_zero**, select **Download**, and restart Home Assistant.
 
 **By hand:** copy `custom_components/brain_zero` into your Home Assistant `custom_components` folder and restart.
 
